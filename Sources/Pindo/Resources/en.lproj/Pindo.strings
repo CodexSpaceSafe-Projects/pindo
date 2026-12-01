@@ -259,6 +259,8 @@
 "待办、分组和备注在本机加密后同步。恢复密钥只保存在设备上。" = "Tasks, groups and notes are encrypted on this device before syncing. Recovery keys remain on your devices.";
 "停用时仍保留本机资料、恢复信息和待上传修改。" = "Local data, recovery information and pending changes are preserved while sync is disabled.";
 "重新连接已保存的资料库" = "Reconnect the saved library";
+"从钥匙串迁移旧版连接" = "Migrate old connection from Keychain";
+"钥匙串中没有找到旧版同步连接。" = "No old sync connection was found in Keychain.";
 "停用云同步" = "Disable cloud sync";
 "继续未完成的连接" = "Resume the pending connection";
 "配对另一台设备" = "Pair another device";

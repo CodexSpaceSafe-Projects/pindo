@@ -3,19 +3,20 @@ import Combine
 import Security
 import PindoCore
 
-protocol V3SecretStorage { func load() throws -> Data?; func save(_ data: Data) throws }
-struct V3KeychainStorage: V3SecretStorage {
-    private var query: [String: Any] { [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"com.pindo.Pindo.sync",kSecAttrAccount as String:"cloudflare-v3"] }
-    func load() throws -> Data? {
-        var request=query;request[kSecReturnData as String]=true;request[kSecMatchLimit as String]=kSecMatchLimitOne
-        var value:CFTypeRef?;let status=SecItemCopyMatching(request as CFDictionary,&value)
+private enum V3LegacyKeychain {
+    static func load() throws -> Data? {
+        let request: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.pindo.Pindo.sync",
+            kSecAttrAccount as String: "cloudflare-v3",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &value)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess,let data=value as? Data else { throw SyncV3Error.storageUnavailable };return data
-    }
-    func save(_ data: Data) throws {
-        let status=SecItemUpdate(query as CFDictionary,[kSecValueData as String:data] as CFDictionary)
-        if status == errSecItemNotFound { var q=query;q[kSecValueData as String]=data;q[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly;guard SecItemAdd(q as CFDictionary,nil)==errSecSuccess else { throw SyncV3Error.storageUnavailable } }
-        else if status != errSecSuccess { throw SyncV3Error.storageUnavailable }
+        guard status == errSecSuccess, let data = value as? Data else { throw SyncV3Error.storageUnavailable }
+        return data
     }
 }
 struct V3Invitation: Codable {
@@ -61,6 +62,7 @@ struct V3Device: Decodable, Identifiable {
     @Published private(set) var invitation:String?
     @Published private(set) var endpoint=""
     @Published private(set) var hasPendingConnection=false
+    @Published private(set) var canMigrateKeychainConnection = false
     private weak var model:AppModel?
     private let secrets:any V3SecretStorage
     private let nameDefaults:UserDefaults
@@ -74,11 +76,19 @@ struct V3Device: Decodable, Identifiable {
     private var timer:Timer?
     private var failures=0
     private var retryAfter=Date.distantPast
-    init(model:AppModel,secrets:any V3SecretStorage=V3KeychainStorage(),defaults:UserDefaults = .standard,transport:@escaping(String)throws->any SyncV3Transport={try SyncV3HTTP(endpoint:$0)}) {
-        self.model=model;self.secrets=secrets;self.factory=transport;self.nameDefaults=defaults
+    init(model: AppModel, secrets: (any V3SecretStorage)? = nil, defaults: UserDefaults = .standard,
+         transport: @escaping (String) throws -> any SyncV3Transport = { try SyncV3HTTP(endpoint: $0) }) {
+        self.model = model
+        self.secrets = secrets ?? V3FileStorage(directory: model.repository.directory)
+        self.factory = transport
+        self.nameDefaults = defaults
         deviceName = (defaults.string(forKey:MacDeviceName.defaultsKey).flatMap { try? MacDeviceName.validated($0) }) ?? MacDeviceName.systemName
     }
-    private func save() throws {try secrets.save(DocumentCodec.encode(journal));hasPendingConnection=journal.pending != nil}
+    private func save() throws {
+        try secrets.save(DocumentCodec.encode(journal))
+        canMigrateKeychainConnection = false
+        hasPendingConnection = journal.pending != nil
+    }
     private func localize(_ text:String)->String {model?.localization(text) ?? text}
     private func failure(_ error:Error) {
         if error is CancellationError {status=localize(model?.isSyncEditing == true ? "等待编辑结束" : "等待同步");return}
@@ -99,14 +109,53 @@ struct V3Device: Decodable, Identifiable {
     }
     func start() {
         do {
-            if let bytes=try secrets.load(){journal=try DocumentCodec.decode(V3SecretJournal.self,from:bytes);guard journal.version==3 else{throw SyncV3Error.unsupportedVersion}}
-            if let pending=journal.pending,try model?.repository.sqlite.binding?.transactionID == pending.connection.transactionID {
-                journal.active=pending.connection;journal.pending=nil;journal.enabled=true;try save()
-            }
-            isConfigured=journal.enabled && journal.active != nil;endpoint=journal.active?.endpoint ?? endpoint;hasPendingConnection=journal.pending != nil
-            if journal.pending != nil && journal.enabled {resumePending()}
-            else if isConfigured {installTimer();syncNow()}
+            let data = try secrets.load()
+            canMigrateKeychainConnection = data == nil
+            if let data { try restoreConnection(decodeJournal(data)) }
         }catch{failure(error)}
+    }
+    func migrateKeychainConnection(load: () throws -> Data? = V3LegacyKeychain.load) {
+        guard canMigrateKeychainConnection, !isSyncing else { return }
+        do {
+            if try secrets.load() != nil {
+                start()
+                return
+            }
+            guard let data = try load() else {
+                errorMessage = localize("钥匙串中没有找到旧版同步连接。")
+                return
+            }
+            let saved = try decodeJournal(data)
+            try secrets.save(data)
+            canMigrateKeychainConnection = false
+            errorMessage = nil
+            status = localize("仅保存在本机")
+            try restoreConnection(saved)
+        } catch { failure(error) }
+    }
+    private func decodeJournal(_ data: Data) throws -> V3SecretJournal {
+        let saved = try DocumentCodec.decode(V3SecretJournal.self, from: data)
+        guard saved.version == 3 else { throw SyncV3Error.unsupportedVersion }
+        return saved
+    }
+    private func restoreConnection(_ saved: V3SecretJournal) throws {
+        journal = saved
+        if let pending = journal.pending,
+           try model?.repository.sqlite.binding?.transactionID == pending.connection.transactionID {
+            journal.active = pending.connection
+            journal.pending = nil
+            journal.enabled = true
+            try save()
+        }
+        isConfigured = journal.enabled && journal.active != nil
+        endpoint = journal.active?.endpoint ?? endpoint
+        hasPendingConnection = journal.pending != nil
+        if hasPendingConnection && journal.enabled {
+            resumePending()
+        } else if isConfigured {
+            installTimer()
+            syncNow()
+        }
     }
     private func installTimer(){timer?.invalidate();timer=Timer.scheduledTimer(withTimeInterval:10,repeats:true){[weak self]_ in Task{@MainActor in self?.syncNow(manual:false)}};RunLoop.main.add(timer!,forMode:.common)}
     func documentDidChange(){guard isConfigured else{return};debounce?.cancel();debounce=Task{[weak self]in try? await Task.sleep(nanoseconds:1_000_000_000);guard !Task.isCancelled else{return};self?.syncNow(manual:false)}}
@@ -174,7 +223,7 @@ struct V3Device: Decodable, Identifiable {
             }
         }
         try check(token);_ = try await engine.info(c);try check(token)
-        // The SQL marker is the connection commit point. Keychain promotion may
+        // The SQL marker is the connection commit point. Credential promotion may
         // fail afterwards; startup resolves that ambiguity without rebinding.
         try store.bind(c.binding,importingLocal:pending.importLocal)
         if let installed=try store.binding{c.epoch=installed.epoch;c.transactionID=installed.transactionID}

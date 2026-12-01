@@ -65,7 +65,7 @@ final class SyncV3HTTPTests: XCTestCase {
         // Resolve intentionally before handing the common encrypted fixture to Kotlin.
         try repo.reloadCurrentDocument();try repo.update{$0.tasks[0].note=String(repeating:"长",count:70_000)}
         _ = try await engine.synchronize(c)
-        // The actual settings controller commits SQL before Keychain promotion.
+        // The actual settings controller commits SQL before credential promotion.
         // Losing that last credential write must be recoverable on next startup.
         let model=try AppModel(directory:dir.appendingPathComponent("controller"))
         let pendingSecrets=FailPromotionSecrets()

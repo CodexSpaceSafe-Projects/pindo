@@ -30,9 +30,15 @@ struct SyncSettings: View {
                         Button(l10n("停用云同步")){confirmDisconnect=true}
                     }else{
                         Text(l10n("停用时仍保留本机资料、恢复信息和待上传修改。"))
-                        Button(l10n("重新连接已保存的资料库")){controller.reconnect()}
+                        if controller.currentDeviceID != nil {
+                            Button(l10n("重新连接已保存的资料库")){controller.reconnect()}
+                        }
                     }
                     if controller.hasPendingConnection{Button(l10n("继续未完成的连接")){controller.resumePending()}.disabled(controller.isSyncing)}
+                    if controller.canMigrateKeychainConnection {
+                        Button(l10n("从钥匙串迁移旧版连接")) { controller.migrateKeychainConnection() }
+                            .disabled(controller.isSyncing)
+                    }
                 }.frame(maxWidth:.infinity,alignment:.leading).padding(6)
             }
             GroupBox(l10n("本机设备名称")){
